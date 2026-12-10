@@ -32,6 +32,7 @@ const SUPABASE_URL =
 const SUPABASE_KEY =
 'sb_publishable_ywmF35YANKsFEdZOs8wDdQ__jIezHTF';
 
+
 const client =
 supabase.createClient(
   SUPABASE_URL,
@@ -188,129 +189,58 @@ function daysSince(dateStr){
 
 
 /* =========================================================
-   7. SESSION / ADMIN AUTH CHECK
+   7. SESSION / ADMIN AUTH
+   IMPORTANT:
+   The session supplied by Supabase auth events is stored
+   locally and reused.
+
+   We DO NOT call auth.getSession() inside loadAll/checkAdmin.
+   This prevents repeated refresh-token requests and 429 errors.
 ========================================================= */
 
-async function getSession(){
 
-  const {
-    data
-  } =
-  await client.auth.getSession();
-
-  return data.session;
-}
-
-
-/* ADMIN UID — UPDATED FOR NEW ADMIN USER */
+/* ADMIN UID */
 
 const ADMIN_UID =
 'f40ac741-d4a0-4320-86ab-f5bedc3d091a';
 
 
-async function checkAdmin(){
+/* Current Supabase session */
 
-  const session =
-    await getSession();
-
-  if(!session){
-
-    $('loginView')
-      .classList
-      .remove('hidden');
-
-    $('app')
-      .classList
-      .add('hidden');
-
-    return false;
-  }
+let CURRENT_SESSION = null;
 
 
-  if(session.user.id !== ADMIN_UID){
+/* Admin verification state */
 
-    await client.auth.signOut();
+let ADMIN_CHECK_IN_PROGRESS = false;
 
-    $('loginView')
-      .classList
-      .remove('hidden');
-
-    $('app')
-      .classList
-      .add('hidden');
-
-    loginMsg(
-      'This account is not an admin account.',
-      true
-    );
-
-    return false;
-  }
+let ADMIN_CHECK_RESULT = null;
 
 
-  const {
-    data,
-    error
-  } =
-  await client
-    .from('profiles')
-    .select('role')
-    .eq('id',session.user.id)
-    .maybeSingle();
+/* Dashboard loading state */
+
+let LOAD_ALL_IN_PROGRESS = false;
+
+let LOAD_ALL_PENDING = false;
 
 
-  if(error){
+/* Show login screen */
 
-    loginMsg(
-      error.message,
-      true
-    );
+function showLoginView(){
 
-    return false;
-  }
+  $('loginView')
+    .classList
+    .remove('hidden');
 
-
-  if(!data){
-
-    await client.auth.signOut();
-
-    $('loginView')
-      .classList
-      .remove('hidden');
-
-    $('app')
-      .classList
-      .add('hidden');
-
-    loginMsg(
-      'Admin profile was not found in the profiles table.',
-      true
-    );
-
-    return false;
-  }
+  $('app')
+    .classList
+    .add('hidden');
+}
 
 
-  if(data.role !== 'admin'){
+/* Show admin application */
 
-    await client.auth.signOut();
-
-    $('loginView')
-      .classList
-      .remove('hidden');
-
-    $('app')
-      .classList
-      .add('hidden');
-
-    loginMsg(
-      'This account is not an admin account.',
-      true
-    );
-
-    return false;
-  }
-
+function showAdminApp(session){
 
   $('loginView')
     .classList
@@ -322,26 +252,323 @@ async function checkAdmin(){
 
   $('adminEmail')
     .textContent =
-    session.user.email || '';
-
-  return true;
+    session?.user?.email || '';
 }
 
 
 /* =========================================================
-   8. LOAD ALL DATA (MAIN DATA FETCH + DASHBOARD CALCULATIONS)
-   (wrapped so any unexpected error is visible instead of
-   silently doing nothing)
+   ADMIN CHECK
+========================================================= */
+
+async function checkAdmin(){
+
+  /*
+    If another admin check is already running,
+    wait for that same check.
+  */
+
+  if(ADMIN_CHECK_IN_PROGRESS){
+
+    while(ADMIN_CHECK_IN_PROGRESS){
+
+      await new Promise(
+        resolve =>
+        setTimeout(resolve,50)
+      );
+
+    }
+
+    return ADMIN_CHECK_RESULT;
+  }
+
+
+  ADMIN_CHECK_IN_PROGRESS = true;
+
+
+  try{
+
+    /*
+      IMPORTANT:
+      Use CURRENT_SESSION.
+
+      Do NOT call client.auth.getSession() here.
+      getSession() can trigger a refresh-token request.
+    */
+
+    const session =
+      CURRENT_SESSION;
+
+
+    if(!session){
+
+      ADMIN_CHECK_RESULT = false;
+
+      showLoginView();
+
+      return false;
+    }
+
+
+    /* Fixed admin account check */
+
+    if(session.user.id !== ADMIN_UID){
+
+      ADMIN_CHECK_RESULT = false;
+
+      try{
+        await client.auth.signOut();
+      }catch(err){
+        console.error(
+          'Non-admin sign out error:',
+          err
+        );
+      }
+
+      CURRENT_SESSION = null;
+
+      showLoginView();
+
+      loginMsg(
+        'This account is not an admin account.',
+        true
+      );
+
+      return false;
+    }
+
+
+    /* Verify admin profile */
+
+    let profileResult =
+      await client
+        .from('profiles')
+        .select('role')
+        .eq(
+          'id',
+          session.user.id
+        )
+        .maybeSingle();
+
+
+    /*
+      If the profile request fails temporarily,
+      retry once without touching the auth session.
+
+      This avoids signing the admin out because of
+      a temporary REST/RLS/network problem.
+    */
+
+    if(profileResult.error){
+
+      console.error(
+        'Admin profile check error:',
+        profileResult.error
+      );
+
+
+      await new Promise(
+        resolve =>
+        setTimeout(resolve,1000)
+      );
+
+
+      profileResult =
+        await client
+          .from('profiles')
+          .select('role')
+          .eq(
+            'id',
+            session.user.id
+          )
+          .maybeSingle();
+    }
+
+
+    const data =
+      profileResult.data;
+
+    const error =
+      profileResult.error;
+
+
+    if(error){
+
+      console.error(
+        'Admin profile check failed:',
+        error
+      );
+
+
+      ADMIN_CHECK_RESULT = false;
+
+      /*
+        IMPORTANT:
+        Do NOT sign out here.
+
+        A temporary 401/429/network error must not
+        destroy the valid admin session.
+      */
+
+      if(
+        error.code === '401' ||
+        error.status === 401
+      ){
+
+        loginMsg(
+          'Your admin session could not be verified. Please wait a moment and refresh.',
+          true
+        );
+
+      }else{
+
+        loginMsg(
+          'Unable to verify the admin profile right now. Please refresh and try again.',
+          true
+        );
+      }
+
+
+      return false;
+    }
+
+
+    if(!data){
+
+      ADMIN_CHECK_RESULT = false;
+
+      /*
+        Only sign out when the authenticated admin account
+        genuinely has no profile row.
+      */
+
+      try{
+        await client.auth.signOut();
+      }catch(err){
+        console.error(
+          'Missing-profile sign out error:',
+          err
+        );
+      }
+
+      CURRENT_SESSION = null;
+
+      showLoginView();
+
+      loginMsg(
+        'Admin profile was not found in the profiles table.',
+        true
+      );
+
+      return false;
+    }
+
+
+    if(data.role !== 'admin'){
+
+      ADMIN_CHECK_RESULT = false;
+
+      try{
+        await client.auth.signOut();
+      }catch(err){
+        console.error(
+          'Invalid-role sign out error:',
+          err
+        );
+      }
+
+      CURRENT_SESSION = null;
+
+      showLoginView();
+
+      loginMsg(
+        'This account is not an admin account.',
+        true
+      );
+
+      return false;
+    }
+
+
+    /* Valid admin session */
+
+    ADMIN_CHECK_RESULT = true;
+
+    showAdminApp(session);
+
+    return true;
+
+
+  }catch(err){
+
+    console.error(
+      'checkAdmin unexpected error:',
+      err
+    );
+
+
+    ADMIN_CHECK_RESULT = false;
+
+
+    /*
+      Do NOT sign out on unexpected temporary errors.
+    */
+
+    loginMsg(
+      'Your admin session could not be verified. Please refresh and try again.',
+      true
+    );
+
+
+    return false;
+
+
+  }finally{
+
+    ADMIN_CHECK_IN_PROGRESS = false;
+
+  }
+}
+
+
+/* =========================================================
+   8. LOAD ALL DATA
+   MAIN DATA FETCH + DASHBOARD CALCULATIONS
 ========================================================= */
 
 let LATEST_ACCOUNTS_BY_USER = {};
 
-/* Current referral commission rate (%), loaded from app_settings */
+
+/* Current referral commission rate (%) */
+
 let CURRENT_COMMISSION_RATE_LOW = 0;
+
 let CURRENT_COMMISSION_RATE_HIGH = 0;
 
 
+/* =========================================================
+   LOAD ALL
+========================================================= */
+
 async function loadAll(){
+
+  /*
+    Serialize complete dashboard loads.
+
+    If another load is already running,
+    remember that another load is requested and
+    run it once after the current one finishes.
+  */
+
+  if(LOAD_ALL_IN_PROGRESS){
+
+    LOAD_ALL_PENDING = true;
+
+    return;
+  }
+
+
+  LOAD_ALL_IN_PROGRESS = true;
+
 
   try{
 
@@ -447,12 +674,17 @@ async function loadAll(){
 
     if(bad){
 
-      console.error('loadAll query error:', bad.error);
+      console.error(
+        'loadAll query error:',
+        bad.error
+      );
+
 
       showMsg(
         bad.error.message,
         true
       );
+
 
       return;
     }
@@ -461,17 +693,22 @@ async function loadAll(){
     const P =
       profiles.data || [];
 
+
     const A =
       accounts.data || [];
+
 
     const D =
       deposits.data || [];
 
+
     const W =
       withdrawals.data || [];
 
+
     const T =
       transactions.data || [];
+
 
     const PE =
       profitEntries.data || [];
@@ -480,6 +717,7 @@ async function loadAll(){
     /* CLIENT NAMES */
 
     const names = {};
+
 
     P.forEach(
       p =>
@@ -490,6 +728,7 @@ async function loadAll(){
     /* ACCOUNTS */
 
     const accByUser = {};
+
 
     A.forEach(
       a =>
@@ -506,9 +745,7 @@ async function loadAll(){
     ===================================================== */
 
 
-    /* TOTAL CLIENTS
-       Only users with role = client
-    */
+    /* TOTAL CLIENTS */
 
     const clientProfiles =
       P.filter(
@@ -574,9 +811,7 @@ async function loadAll(){
       money(pendingWithdrawal);
 
 
-    /* TOTAL CLIENT PROFIT
-       60% CLIENT SHARE
-    */
+    /* TOTAL CLIENT PROFIT */
 
     const totalProfit =
       PE.reduce(
@@ -609,10 +844,7 @@ async function loadAll(){
       money(withdrawalFee);
 
 
-    /* TOTAL WITHDRAWAL PAID (APPROVED)
-       Sum of all approved withdrawal amounts —
-       what has actually been paid out to clients so far.
-    */
+    /* TOTAL WITHDRAWAL PAID */
 
     const totalWithdrawalPaid =
       approvedWithdrawals.reduce(
@@ -626,9 +858,7 @@ async function loadAll(){
       money(totalWithdrawalPaid);
 
 
-    /* DESK PROFIT
-       MANAGER 40%
-    */
+    /* DESK PROFIT */
 
     const deskProfit =
       PE.reduce(
@@ -643,18 +873,14 @@ async function loadAll(){
 
 
     /* =====================================================
-       REFERRAL PROGRAM — DASHBOARD CALCULATIONS
-       Uses `referral_commissions` (per-commission rows) and
-       `profiles.referred_by` to build summary + client table.
+       REFERRAL PROGRAM
     ===================================================== */
 
     const RC =
       referralCommissions.data || [];
 
 
-    /* TOTAL REFERRALS
-       Every client profile that has someone in referred_by
-    */
+    /* TOTAL REFERRALS */
 
     const totalReferrals =
       P.filter(
@@ -666,10 +892,7 @@ async function loadAll(){
       totalReferrals;
 
 
-    /* ACTIVE REFERRERS
-       Distinct clients who have at least one commission entry
-       (i.e. someone they referred actually made a deposit)
-    */
+    /* ACTIVE REFERRERS */
 
     const activeReferrerIds =
       new Set(
@@ -683,10 +906,7 @@ async function loadAll(){
       activeReferrerIds.size;
 
 
-    /* REFERRED DEPOSITS
-       Sum of the underlying deposit amount behind every
-       commission row
-    */
+    /* REFERRED DEPOSITS */
 
     const referredDepositsTotal =
       RC.reduce(
@@ -714,39 +934,44 @@ async function loadAll(){
       money(totalCommissionPaid);
 
 
-    /* COMMISSION RATE SETTING
-       Stored in app_settings as key = 'referral_commission_rate'
-    */
+    /* COMMISSION RATE SETTINGS */
 
-const lowRateRow =
-  (appSettings.data || []).find(
-    x => x.key === 'referral_commission_rate_low'
-  );
-
-const highRateRow =
-  (appSettings.data || []).find(
-    x => x.key === 'referral_commission_rate_high'
-  );
+    const lowRateRow =
+      (appSettings.data || []).find(
+        x =>
+        x.key ===
+        'referral_commission_rate_low'
+      );
 
 
-CURRENT_COMMISSION_RATE_LOW =
-  lowRateRow
-  ? Number(lowRateRow.value)
-  : 0;
+    const highRateRow =
+      (appSettings.data || []).find(
+        x =>
+        x.key ===
+        'referral_commission_rate_high'
+      );
 
 
-CURRENT_COMMISSION_RATE_HIGH =
-  highRateRow
-  ? Number(highRateRow.value)
-  : 0;
+    CURRENT_COMMISSION_RATE_LOW =
+      lowRateRow
+      ? Number(lowRateRow.value)
+      : 0;
 
 
-$('commissionRateLowInput').value =
-  CURRENT_COMMISSION_RATE_LOW;
+    CURRENT_COMMISSION_RATE_HIGH =
+      highRateRow
+      ? Number(highRateRow.value)
+      : 0;
 
 
-$('commissionRateHighInput').value =
-  CURRENT_COMMISSION_RATE_HIGH;
+    $('commissionRateLowInput').value =
+      CURRENT_COMMISSION_RATE_LOW;
+
+
+    $('commissionRateHighInput').value =
+      CURRENT_COMMISSION_RATE_HIGH;
+
+
     /* =====================================================
        RENDER TABLES
     ===================================================== */
@@ -757,41 +982,78 @@ $('commissionRateHighInput').value =
       accByUser
     );
 
+
     renderWithdrawals(
       W,
       names,
       accByUser
     );
 
+
     renderAccounts(
       A,
       names
     );
+
 
     renderReferrals(
       P,
       RC
     );
 
+
     renderTransactions(
       T,
       names
     );
+
 
     renderProfitEntries(
       PE,
       names
     );
 
+
   }catch(err){
 
-    console.error('loadAll unexpected error:', err);
+    console.error(
+      'loadAll unexpected error:',
+      err
+    );
+
 
     showMsg(
       'Something went wrong while loading data: ' +
-      (err && err.message ? err.message : String(err)),
+      (
+        err &&
+        err.message
+        ? err.message
+        : String(err)
+      ),
       true
     );
+
+
+  }finally{
+
+    LOAD_ALL_IN_PROGRESS = false;
+
+
+    /*
+      If another refresh/load was requested while the
+      current load was running, execute exactly one more.
+    */
+
+    if(LOAD_ALL_PENDING){
+
+      LOAD_ALL_PENDING = false;
+
+
+      setTimeout(
+        () => loadAll(),
+        0
+      );
+    }
 
   }
 }
@@ -800,6 +1062,7 @@ $('commissionRateHighInput').value =
 /* =========================================================
    9. TABLE RENDERERS
 ========================================================= */
+
 
 /* ---------- 9a. DEPOSIT TABLE ---------- */
 
@@ -846,8 +1109,10 @@ function renderDeposits(
         const p =
           names[r.user_id] || {};
 
+
         const hasAccount =
           !!accByUser[r.user_id];
+
 
         let actionCell = '—';
 
@@ -897,11 +1162,6 @@ function renderDeposits(
           }
         }
 
-
-        /* =================================================
-           PROOF THUMBNAIL PREVIEW
-           Click thumbnail or "View screenshot" to open full image
-        ================================================= */
 
         const proofCell =
           r.proof_url
@@ -1059,6 +1319,7 @@ function renderWithdrawals(
         const p =
           names[r.user_id] || {};
 
+
         const hasAccount =
           !!accByUser[r.user_id];
 
@@ -1066,8 +1327,10 @@ function renderWithdrawals(
         const amount =
           Number(r.amount || 0);
 
+
         const fee =
           WITHDRAWAL_FEE;
+
 
         const netAmount =
           Math.max(
@@ -1103,10 +1366,12 @@ function renderWithdrawals(
             const acc =
               accByUser[r.user_id];
 
+
             const days =
               daysSince(
                 acc?.first_deposit_at
               );
+
 
             const principalUnlocked =
               days !== null &&
@@ -1189,9 +1454,7 @@ function renderWithdrawals(
 
 
           <td>
-
             ${money(amount)}
-
           </td>
 
 
@@ -1428,7 +1691,7 @@ function renderAccounts(
 }
 
 
-/* ---------- 9d. PROFIT ENTRIES (DAILY RESULTS) TABLE ---------- */
+/* ---------- 9d. PROFIT ENTRIES ---------- */
 
 function renderProfitEntries(
   rows,
@@ -1469,6 +1732,7 @@ function renderProfitEntries(
 
         const p =
           names[r.user_id] || {};
+
 
         const up =
           Number(r.total_result) >= 0;
@@ -1595,11 +1859,7 @@ function renderTransactions(
 }
 
 
-/* ---------- 9f. REFERRAL PROGRAM TABLE ----------
-   Per-client breakdown: referral code, how many people they
-   referred (commission rows), total referred deposits, and
-   total earnings from those referrals.
-*/
+/* ---------- 9f. REFERRAL PROGRAM TABLE ---------- */
 
 function renderReferrals(
   profiles,
@@ -1625,6 +1885,7 @@ function renderReferrals(
 
   const byReferrer = {};
 
+
   commissions.forEach(c => {
 
     if(!byReferrer[c.referrer_user_id]){
@@ -1636,10 +1897,13 @@ function renderReferrals(
       };
     }
 
+
     byReferrer[c.referrer_user_id].count += 1;
+
 
     byReferrer[c.referrer_user_id].deposits +=
       Number(c.deposit_amount || 0);
+
 
     byReferrer[c.referrer_user_id].earnings +=
       Number(c.commission_amount || 0);
@@ -1647,8 +1911,7 @@ function renderReferrals(
   });
 
 
-  /* Only show clients who have a referral code
-     or have referred someone / earned something */
+  /* Only show clients with referral activity */
 
   const rows =
     clientProfiles.filter(
@@ -1692,7 +1955,11 @@ function renderReferrals(
 
         const stats =
           byReferrer[p.id] ||
-          { count:0, deposits:0, earnings:0 };
+          {
+            count:0,
+            deposits:0,
+            earnings:0
+          };
 
 
         return `
@@ -1711,17 +1978,21 @@ function renderReferrals(
 
           </td>
 
+
           <td class="wallet">
             ${esc(p.referral_code || '—')}
           </td>
+
 
           <td>
             ${stats.count}
           </td>
 
+
           <td>
             ${money(stats.deposits)}
           </td>
+
 
           <td>
             ${money(stats.earnings)}
@@ -1989,6 +2260,7 @@ Manager share (40%): ${money(managerShare)} recorded only.`
    12. APPROVE / REJECT DEPOSIT ACTIONS
 ========================================================= */
 
+
 /* ---------- 12a. APPROVE DEPOSIT ---------- */
 
 async function approveDeposit(id){
@@ -2230,6 +2502,7 @@ async function rejectDeposit(id){
    13. APPROVE / REJECT WITHDRAWAL ACTIONS
 ========================================================= */
 
+
 /* ---------- 13a. APPROVE WITHDRAWAL ---------- */
 
 async function approveWithdrawal(id){
@@ -2281,8 +2554,6 @@ async function approveWithdrawal(id){
       amt - fee
     );
 
-
-  /* CONFIRMATION */
 
   if(
     !confirm(
@@ -2575,56 +2846,31 @@ async function rejectWithdrawal(id){
    14. LOGIN / LOGOUT / REFRESH EVENT HANDLERS
 ========================================================= */
 
+
 /* ---------- 14a. LOGIN ---------- */
 
-$('loginBtn').addEventListener('click', async()=>{
+$('loginBtn').addEventListener(
+  'click',
+  async()=>{
 
-  const email =
-    $('email')
-    .value
-    .trim();
-
-
-  const password =
-    $('password')
-    .value;
+    const email =
+      $('email')
+      .value
+      .trim();
 
 
-  if(
-    !email ||
-    !password
-  ){
-
-    loginMsg(
-      'Enter email and password.',
-      true
-    );
-
-    return;
-  }
+    const password =
+      $('password')
+      .value;
 
 
-  $('loginBtn')
-    .disabled = true;
-
-
-  try{
-
-    const {
-      error
-    } =
-    await client.auth.signInWithPassword({
-      email,
-
-      password
-
-    });
-
-
-    if(error){
+    if(
+      !email ||
+      !password
+    ){
 
       loginMsg(
-        error.message,
+        'Enter email and password.',
         true
       );
 
@@ -2632,33 +2878,88 @@ $('loginBtn').addEventListener('click', async()=>{
     }
 
 
-    loginMsg(
-      'Login successful.'
-    );
-
-
-    await loadAll();
-
-
-  }catch(err){
-
-    console.error('Login error:', err);
-
-    loginMsg(
-      'Something went wrong logging in: ' +
-      (err && err.message ? err.message : String(err)),
-      true
-    );
-
-
-  }finally{
-
     $('loginBtn')
-      .disabled = false;
+      .disabled = true;
+
+
+    try{
+
+      const {
+        data,
+        error
+      } =
+      await client.auth.signInWithPassword({
+
+        email,
+
+        password
+
+      });
+
+
+      if(error){
+
+        loginMsg(
+          error.message,
+          true
+        );
+
+        return;
+      }
+
+
+      /*
+        Save the session returned directly by Supabase.
+
+        The SIGNED_IN event will also update CURRENT_SESSION
+        and trigger the dashboard load.
+
+        We intentionally DO NOT call loadAll() here.
+      */
+
+      if(data?.session){
+
+        CURRENT_SESSION =
+          data.session;
+
+      }
+
+
+      ADMIN_CHECK_RESULT = null;
+
+
+      loginMsg(
+        'Login successful.'
+      );
+
+
+    }catch(err){
+
+      console.error(
+        'Login error:',
+        err
+      );
+
+
+      loginMsg(
+        'Something went wrong logging in: ' +
+        (
+          err?.message ||
+          String(err)
+        ),
+        true
+      );
+
+
+    }finally{
+
+      $('loginBtn')
+        .disabled = false;
+
+    }
 
   }
-
-});
+);
 
 
 /* ---------- 14b. ENTER KEY LOGIN ---------- */
@@ -2668,8 +2969,13 @@ $('password')
   'keydown',
   e => {
 
-    if(e.key === 'Enter')
+    if(e.key === 'Enter'){
+
+      e.preventDefault();
+
       $('loginBtn').click();
+
+    }
 
   }
 );
@@ -2677,74 +2983,270 @@ $('password')
 
 /* ---------- 14c. LOGOUT ---------- */
 
-$('logoutBtn').addEventListener('click', async()=>{
+$('logoutBtn').addEventListener(
+  'click',
+  async()=>{
 
-  await client.auth.signOut();
+    try{
 
-  location.reload();
+      await client.auth.signOut();
 
-});
+    }catch(err){
 
+      console.error(
+        'Logout error:',
+        err
+      );
 
-/* ---------- 14d. REFRESH ----------
-   (uses addEventListener + visible "Refreshing..." state so
-   it's obvious the click registered, and any error surfaces
-   instead of failing silently)
-*/
+    }finally{
 
-$('refreshBtn').addEventListener('click', async()=>{
+      CURRENT_SESSION = null;
 
-  const btn = $('refreshBtn');
+      ADMIN_CHECK_RESULT = null;
 
-  const originalText = btn.textContent;
+      showLoginView();
 
-  btn.disabled = true;
+    }
 
-  btn.textContent = 'Refreshing...';
-
-
-  try{
-
-    await loadAll();
-
-
-  }catch(err){
-
-    console.error('Refresh error:', err);
-
-    showMsg(
-      'Refresh failed: ' +
-      (err && err.message ? err.message : String(err)),
-      true
-    );
-
-
-  }finally{
-
-    btn.disabled = false;
-
-    btn.textContent = originalText;
-
-  }
-
-});
-
-
-/* =========================================================
-   15. AUTH STATE LISTENER & APP START
-========================================================= */
-
-client.auth.onAuthStateChange(
-  (_event)=>{
-    setTimeout(
-      loadAll,
-      0
-    );
   }
 );
 
 
-loadAll();
+/* ---------- 14d. REFRESH ---------- */
+
+$('refreshBtn').addEventListener(
+  'click',
+  async()=>{
+
+    const btn =
+      $('refreshBtn');
+
+
+    const originalText =
+      btn.textContent;
+
+
+    btn.disabled = true;
+
+    btn.textContent =
+      'Refreshing...';
+
+
+    try{
+
+      /*
+        Manual refresh uses the current session.
+        It does not call auth.getSession().
+      */
+
+      await loadAll();
+
+
+    }catch(err){
+
+      console.error(
+        'Refresh error:',
+        err
+      );
+
+
+      showMsg(
+        'Refresh failed: ' +
+        (
+          err?.message ||
+          String(err)
+        ),
+        true
+      );
+
+
+    }finally{
+
+      btn.disabled = false;
+
+      btn.textContent =
+        originalText;
+
+    }
+
+  }
+);
+
+
+/* =========================================================
+   15. AUTH STATE LISTENER & APP START
+   =========================================================
+
+   IMPORTANT AUTH DESIGN:
+
+   INITIAL_SESSION:
+     Supabase gives us the existing session.
+     Store it and load dashboard once.
+
+   SIGNED_IN:
+     Store session and load dashboard once.
+
+   TOKEN_REFRESHED:
+     Only update CURRENT_SESSION.
+     NEVER call loadAll().
+     NEVER call getSession().
+
+   SIGNED_OUT:
+     Clear session and show login.
+
+========================================================= */
+
+client.auth.onAuthStateChange(
+  (event,session)=>{
+
+    console.log(
+      'Supabase auth event:',
+      event
+    );
+
+
+    /* -----------------------------------------
+       INITIAL SESSION
+    ----------------------------------------- */
+
+    if(event === 'INITIAL_SESSION'){
+
+      CURRENT_SESSION =
+        session || null;
+
+
+      ADMIN_CHECK_RESULT = null;
+
+
+      if(session){
+
+        /*
+          Let Supabase finish its auth event cycle
+          before querying profiles.
+        */
+
+        setTimeout(
+          ()=>{
+            loadAll();
+          },
+          0
+        );
+
+      }else{
+
+        showLoginView();
+
+      }
+
+
+      return;
+    }
+
+
+    /* -----------------------------------------
+       SIGNED IN
+    ----------------------------------------- */
+
+    if(event === 'SIGNED_IN'){
+
+      CURRENT_SESSION =
+        session || CURRENT_SESSION;
+
+
+      ADMIN_CHECK_RESULT = null;
+
+
+      /*
+        Only one load is triggered here.
+        Login button itself does NOT call loadAll().
+      */
+
+      setTimeout(
+        ()=>{
+          loadAll();
+        },
+        0
+      );
+
+
+      return;
+    }
+
+
+    /* -----------------------------------------
+       TOKEN REFRESHED
+    ----------------------------------------- */
+
+    if(event === 'TOKEN_REFRESHED'){
+
+      /*
+        IMPORTANT:
+        Do not load dashboard here.
+
+        Supabase automatically refreshes the access token.
+        Re-querying dashboard data on every refresh can
+        create unnecessary requests and 429 problems.
+      */
+
+      if(session){
+
+        CURRENT_SESSION =
+          session;
+
+      }
+
+
+      return;
+    }
+
+
+    /* -----------------------------------------
+       USER UPDATED
+    ----------------------------------------- */
+
+    if(event === 'USER_UPDATED'){
+
+      if(session){
+
+        CURRENT_SESSION =
+          session;
+
+      }
+
+
+      return;
+    }
+
+
+    /* -----------------------------------------
+       SIGNED OUT
+    ----------------------------------------- */
+
+    if(event === 'SIGNED_OUT'){
+
+      CURRENT_SESSION = null;
+
+      ADMIN_CHECK_RESULT = null;
+
+      showLoginView();
+
+      return;
+    }
+
+  }
+);
+
+
+/* =========================================================
+   APP START
+   IMPORTANT:
+   Do NOT call loadAll() here.
+
+   INITIAL_SESSION event above is responsible for the
+   first dashboard load. Calling loadAll() here as well
+   would create duplicate auth/data work.
+========================================================= */
+
 
 /* =========================================================
    16. REFERRAL PROGRAM — SAVE TIERED COMMISSION RATES
@@ -2753,56 +3255,28 @@ loadAll();
 
 /* ---------- 16a. SAVE $100 → $499.99 RATE ---------- */
 
-$('saveLowRateBtn').addEventListener('click', async()=>{
+$('saveLowRateBtn').addEventListener(
+  'click',
+  async()=>{
 
-  const input =
-    $('commissionRateLowInput');
-
-  const newRate =
-    parseFloat(input.value);
-
-
-  if(
-    isNaN(newRate) ||
-    newRate < 0 ||
-    newRate > 100
-  ){
-
-    showMsg(
-      'Enter a valid commission rate between 0 and 100.',
-      true
-    );
-
-    return;
-  }
+    const input =
+      $('commissionRateLowInput');
 
 
-  const btn =
-    $('saveLowRateBtn');
-
-  btn.disabled = true;
-
-
-  try{
-
-    const {
-      error
-    } =
-    await client
-      .from('app_settings')
-      .upsert(
-        {
-          key:'referral_commission_rate_low',
-          value:String(newRate)
-        },
-        {onConflict:'key'}
+    const newRate =
+      parseFloat(
+        input.value
       );
 
 
-    if(error){
+    if(
+      isNaN(newRate) ||
+      newRate < 0 ||
+      newRate > 100
+    ){
 
       showMsg(
-        error.message,
+        'Enter a valid commission rate between 0 and 100.',
         true
       );
 
@@ -2810,110 +3284,122 @@ $('saveLowRateBtn').addEventListener('click', async()=>{
     }
 
 
-    CURRENT_COMMISSION_RATE_LOW =
-      newRate;
+    const btn =
+      $('saveLowRateBtn');
 
 
-    const note =
-      $('lowRateSavedNote');
-
-    note.textContent =
-      'Saved ✓';
+    btn.disabled = true;
 
 
-    setTimeout(
-      () => note.textContent = '',
-      3000
-    );
+    try{
+
+      const {
+        error
+      } =
+      await client
+        .from('app_settings')
+        .upsert(
+          {
+            key:'referral_commission_rate_low',
+            value:String(newRate)
+          },
+          {
+            onConflict:'key'
+          }
+        );
 
 
-    showMsg(
-      '$100–$499.99 commission rate updated to ' +
-      newRate +
-      '%.'
-    );
+      if(error){
+
+        showMsg(
+          error.message,
+          true
+        );
+
+        return;
+      }
 
 
-  }catch(err){
-
-    console.error(
-      'Save low referral rate error:',
-      err
-    );
+      CURRENT_COMMISSION_RATE_LOW =
+        newRate;
 
 
-    showMsg(
-      'Failed to save commission rate: ' +
-      (
-        err && err.message
-        ? err.message
-        : String(err)
-      ),
-      true
-    );
+      const note =
+        $('lowRateSavedNote');
 
 
-  }finally{
+      note.textContent =
+        'Saved ✓';
 
-    btn.disabled = false;
+
+      setTimeout(
+        () =>
+        note.textContent = '',
+        3000
+      );
+
+
+      showMsg(
+        '$100–$499.99 commission rate updated to ' +
+        newRate +
+        '%.'
+      );
+
+
+    }catch(err){
+
+      console.error(
+        'Save low referral rate error:',
+        err
+      );
+
+
+      showMsg(
+        'Failed to save commission rate: ' +
+        (
+          err &&
+          err.message
+          ? err.message
+          : String(err)
+        ),
+        true
+      );
+
+
+    }finally{
+
+      btn.disabled = false;
+
+    }
 
   }
-
-});
+);
 
 
 /* ---------- 16b. SAVE $500+ RATE ---------- */
 
-$('saveHighRateBtn').addEventListener('click', async()=>{
+$('saveHighRateBtn').addEventListener(
+  'click',
+  async()=>{
 
-  const input =
-    $('commissionRateHighInput');
-
-  const newRate =
-    parseFloat(input.value);
-
-
-  if(
-    isNaN(newRate) ||
-    newRate < 0 ||
-    newRate > 100
-  ){
-
-    showMsg(
-      'Enter a valid commission rate between 0 and 100.',
-      true
-    );
-
-    return;
-  }
+    const input =
+      $('commissionRateHighInput');
 
 
-  const btn =
-    $('saveHighRateBtn');
-
-  btn.disabled = true;
-
-
-  try{
-
-    const {
-      error
-    } =
-    await client
-      .from('app_settings')
-      .upsert(
-        {
-          key:'referral_commission_rate_high',
-          value:String(newRate)
-        },
-        {onConflict:'key'}
+    const newRate =
+      parseFloat(
+        input.value
       );
 
 
-    if(error){
+    if(
+      isNaN(newRate) ||
+      newRate < 0 ||
+      newRate > 100
+    ){
 
       showMsg(
-        error.message,
+        'Enter a valid commission rate between 0 and 100.',
         true
       );
 
@@ -2921,53 +3407,93 @@ $('saveHighRateBtn').addEventListener('click', async()=>{
     }
 
 
-    CURRENT_COMMISSION_RATE_HIGH =
-      newRate;
+    const btn =
+      $('saveHighRateBtn');
 
 
-    const note =
-      $('highRateSavedNote');
-
-    note.textContent =
-      'Saved ✓';
+    btn.disabled = true;
 
 
-    setTimeout(
-      () => note.textContent = '',
-      3000
-    );
+    try{
+
+      const {
+        error
+      } =
+      await client
+        .from('app_settings')
+        .upsert(
+          {
+            key:'referral_commission_rate_high',
+            value:String(newRate)
+          },
+          {
+            onConflict:'key'
+          }
+        );
 
 
-    showMsg(
-      '$500+ commission rate updated to ' +
-      newRate +
-      '%.'
-    );
+      if(error){
+
+        showMsg(
+          error.message,
+          true
+        );
+
+        return;
+      }
 
 
-  }catch(err){
-
-    console.error(
-      'Save high referral rate error:',
-      err
-    );
+      CURRENT_COMMISSION_RATE_HIGH =
+        newRate;
 
 
-    showMsg(
-      'Failed to save commission rate: ' +
-      (
-        err && err.message
-        ? err.message
-        : String(err)
-      ),
-      true
-    );
+      const note =
+        $('highRateSavedNote');
 
 
-  }finally{
+      note.textContent =
+        'Saved ✓';
 
-    btn.disabled = false;
+
+      setTimeout(
+        () =>
+        note.textContent = '',
+        3000
+      );
+
+
+      showMsg(
+        '$500+ commission rate updated to ' +
+        newRate +
+        '%.'
+      );
+
+
+    }catch(err){
+
+      console.error(
+        'Save high referral rate error:',
+        err
+      );
+
+
+      showMsg(
+        'Failed to save commission rate: ' +
+        (
+          err &&
+          err.message
+          ? err.message
+          : String(err)
+        ),
+        true
+      );
+
+
+    }finally{
+
+      btn.disabled = false;
+
+    }
 
   }
-
-});
+);

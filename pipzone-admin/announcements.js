@@ -71,73 +71,307 @@ function togglePw(id, btn) {
 }
 
 /* ---- 5. SESSION / ADMIN AUTH CHECK ---- */
+
 async function getSession() {
-  const { data } = await client.auth.getSession();
-  return data.session;
+  try {
+    const { data, error } = await client.auth.getSession();
+
+    if (error) {
+      console.error('getSession error:', error);
+      return null;
+    }
+
+    return data?.session || null;
+
+  } catch (err) {
+    console.error('getSession unexpected error:', err);
+    return null;
+  }
 }
 
-async function checkAdmin() {
-  const session = await getSession();
 
-  if (!session) {
-    $('loginView').classList.remove('hidden');
-    $('app').classList.add('hidden');
-    return false;
-  }
+/* Prevent overlapping admin checks */
 
-  if (session.user.id !== ADMIN_UID) {
-    await client.auth.signOut();
-    $('loginView').classList.remove('hidden');
-    $('app').classList.add('hidden');
-    loginMsg('This account is not an admin account.', true);
-    return false;
-  }
+let ADMIN_CHECK_IN_PROGRESS = false;
 
-  const { data, error } = await client
-    .from('profiles')
-    .select('role')
-    .eq('id', session.user.id)
-    .maybeSingle();
+let ADMIN_CHECK_RESULT = null;
 
-  if (error) {
-    loginMsg(error.message, true);
-    return false;
-  }
 
-  if (!data || data.role !== 'admin') {
-    await client.auth.signOut();
-    $('loginView').classList.remove('hidden');
-    $('app').classList.add('hidden');
-    loginMsg('This account is not an admin account.', true);
-    return false;
-  }
+function showLoginView() {
+  $('loginView').classList.remove('hidden');
+  $('app').classList.add('hidden');
+}
 
+
+function showAdminApp(session) {
   $('loginView').classList.add('hidden');
   $('app').classList.remove('hidden');
-  $('adminEmail').textContent = session.user.email || '';
-  return true;
+  $('adminEmail').textContent = session?.user?.email || '';
+}
+
+
+async function checkAdmin() {
+
+  if (ADMIN_CHECK_IN_PROGRESS) {
+
+    while (ADMIN_CHECK_IN_PROGRESS) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+
+    return ADMIN_CHECK_RESULT;
+  }
+
+
+  ADMIN_CHECK_IN_PROGRESS = true;
+
+
+  try {
+
+    const session = await getSession();
+
+
+    if (!session) {
+
+      ADMIN_CHECK_RESULT = false;
+
+      showLoginView();
+
+      return false;
+    }
+
+
+    if (session.user.id !== ADMIN_UID) {
+
+      ADMIN_CHECK_RESULT = false;
+
+      await client.auth.signOut();
+
+      showLoginView();
+
+      loginMsg(
+        'This account is not an admin account.',
+        true
+      );
+
+      return false;
+    }
+
+
+    const { data, error } = await client
+      .from('profiles')
+      .select('role')
+      .eq('id', session.user.id)
+      .maybeSingle();
+
+
+    if (error) {
+
+      /*
+        Do NOT sign out on a temporary database,
+        network, 401 or 429 error.
+      */
+
+      console.error(
+        'Admin profile check error:',
+        error
+      );
+
+      ADMIN_CHECK_RESULT = false;
+
+      showLoginView();
+
+      loginMsg(
+        error.message ||
+        'Unable to verify the admin session.',
+        true
+      );
+
+      return false;
+    }
+
+
+    if (!data) {
+
+      ADMIN_CHECK_RESULT = false;
+
+      await client.auth.signOut();
+
+      showLoginView();
+
+      loginMsg(
+        'Admin profile was not found in the profiles table.',
+        true
+      );
+
+      return false;
+    }
+
+
+    if (data.role !== 'admin') {
+
+      ADMIN_CHECK_RESULT = false;
+
+      await client.auth.signOut();
+
+      showLoginView();
+
+      loginMsg(
+        'This account is not an admin account.',
+        true
+      );
+
+      return false;
+    }
+
+
+    ADMIN_CHECK_RESULT = true;
+
+    showAdminApp(session);
+
+    return true;
+
+
+  } catch (err) {
+
+    console.error(
+      'checkAdmin unexpected error:',
+      err
+    );
+
+    ADMIN_CHECK_RESULT = false;
+
+    showLoginView();
+
+    loginMsg(
+      err?.message ||
+      'Unable to verify the admin session.',
+      true
+    );
+
+    return false;
+
+  } finally {
+
+    ADMIN_CHECK_IN_PROGRESS = false;
+
+  }
 }
 
 /* ---- 6. LOAD CLIENTS + ANNOUNCEMENT HISTORY ---- */
+
+let LOAD_ALL_IN_PROGRESS = false;
+let LOAD_ALL_PENDING = false;
+
+
 async function loadAll() {
+
+  if (LOAD_ALL_IN_PROGRESS) {
+
+    LOAD_ALL_PENDING = true;
+
+    return;
+  }
+
+
+  LOAD_ALL_IN_PROGRESS = true;
+
+
   try {
+
     if (!(await checkAdmin())) return;
 
-    const [profiles, announcements] = await Promise.all([
-      client.from('profiles').select('id,full_name,role').eq('role', 'client').order('created_at', { ascending: false }),
-      client.from('announcements').select('*').order('created_at', { ascending: false }).limit(30)
-    ]);
 
-    if (profiles.error) { showMsg(profiles.error.message, true); return; }
-    if (announcements.error) { showMsg(announcements.error.message, true); return; }
+    const [profiles, announcements] =
+      await Promise.all([
 
-    ALL_CLIENT_PROFILES = profiles.data || [];
-    renderClientChecklist(ALL_CLIENT_PROFILES);
-    renderAnnouncementHistory(announcements.data || []);
+        client
+          .from('profiles')
+          .select('id,full_name,role')
+          .eq('role', 'client')
+          .order(
+            'created_at',
+            { ascending: false }
+          ),
+
+        client
+          .from('announcements')
+          .select('*')
+          .order(
+            'created_at',
+            { ascending: false }
+          )
+          .limit(30)
+
+      ]);
+
+
+    if (profiles.error) {
+
+      showMsg(
+        profiles.error.message,
+        true
+      );
+
+      return;
+    }
+
+
+    if (announcements.error) {
+
+      showMsg(
+        announcements.error.message,
+        true
+      );
+
+      return;
+    }
+
+
+    ALL_CLIENT_PROFILES =
+      profiles.data || [];
+
+
+    renderClientChecklist(
+      ALL_CLIENT_PROFILES
+    );
+
+
+    renderAnnouncementHistory(
+      announcements.data || []
+    );
+
 
   } catch (err) {
-    console.error('loadAll unexpected error:', err);
-    showMsg('Something went wrong while loading data: ' + (err?.message || String(err)), true);
+
+    console.error(
+      'loadAll unexpected error:',
+      err
+    );
+
+    showMsg(
+      'Something went wrong while loading data: ' +
+      (
+        err?.message ||
+        String(err)
+      ),
+      true
+    );
+
+
+  } finally {
+
+    LOAD_ALL_IN_PROGRESS = false;
+
+
+    if (LOAD_ALL_PENDING) {
+
+      LOAD_ALL_PENDING = false;
+
+      setTimeout(
+        () => loadAll(),
+        0
+      );
+    }
   }
 }
 
@@ -333,41 +567,201 @@ function renderAnnouncementHistory(rows) {
 }
 
 /* ---- 13. LOGIN / LOGOUT EVENT HANDLERS ---- */
-$('loginBtn').addEventListener('click', async () => {
-  const email = $('email').value.trim();
-  const password = $('password').value;
 
-  if (!email || !password) { loginMsg('Enter email and password.', true); return; }
+$('loginBtn').addEventListener('click', async () => {
+
+  const email =
+    $('email')
+      .value
+      .trim();
+
+  const password =
+    $('password').value;
+
+
+  if (!email || !password) {
+
+    loginMsg(
+      'Enter email and password.',
+      true
+    );
+
+    return;
+  }
+
 
   $('loginBtn').disabled = true;
 
+
   try {
-    const { error } = await client.auth.signInWithPassword({ email, password });
-    if (error) { loginMsg(error.message, true); return; }
-    loginMsg('Login successful.');
+
+    const { error } =
+      await client.auth.signInWithPassword({
+        email,
+        password
+      });
+
+
+    if (error) {
+
+      loginMsg(
+        error.message,
+        true
+      );
+
+      return;
+    }
+
+
+    loginMsg(
+      'Login successful.'
+    );
+
+
+    /*
+      SIGNED_IN event may also call loadAll().
+      LOAD_ALL_IN_PROGRESS prevents duplicate loading.
+    */
+
     await loadAll();
 
+
   } catch (err) {
-    console.error('Login error:', err);
-    loginMsg('Something went wrong logging in: ' + (err?.message || String(err)), true);
+
+    console.error(
+      'Login error:',
+      err
+    );
+
+    loginMsg(
+      'Something went wrong logging in: ' +
+      (
+        err?.message ||
+        String(err)
+      ),
+      true
+    );
+
 
   } finally {
+
     $('loginBtn').disabled = false;
+
   }
 });
 
-$('password').addEventListener('keydown', e => {
-  if (e.key === 'Enter') $('loginBtn').click();
-});
 
-$('logoutBtn').addEventListener('click', async () => {
-  await client.auth.signOut();
-  location.reload();
-});
+$('password').addEventListener(
+  'keydown',
+  e => {
+
+    if (e.key === 'Enter') {
+
+      e.preventDefault();
+
+      $('loginBtn').click();
+
+    }
+  }
+);
+
+
+$('logoutBtn').addEventListener(
+  'click',
+  async () => {
+
+    try {
+
+      await client.auth.signOut();
+
+    } catch (err) {
+
+      console.error(
+        'Logout error:',
+        err
+      );
+
+    } finally {
+
+      ADMIN_CHECK_RESULT = null;
+
+      location.reload();
+
+    }
+  }
+);
 
 /* ---- 14. AUTH STATE LISTENER & APP START ---- */
-client.auth.onAuthStateChange((_event) => {
-  setTimeout(loadAll, 0);
-});
+
+/*
+  IMPORTANT:
+  TOKEN_REFRESHED is intentionally ignored.
+
+  Supabase automatically refreshes the access token.
+  We do NOT reload profiles + announcements every time
+  the token is refreshed.
+
+  This prevents unnecessary requests and helps avoid
+  repeated refresh-token 429 / subsequent 401 errors.
+*/
+
+client.auth.onAuthStateChange(
+  (event, session) => {
+
+    console.log(
+      'Supabase auth event:',
+      event
+    );
+
+
+    if (event === 'INITIAL_SESSION') {
+
+      setTimeout(
+        () => loadAll(),
+        0
+      );
+
+      return;
+    }
+
+
+    if (event === 'SIGNED_IN') {
+
+      /*
+        Login handler also calls loadAll().
+        The load lock prevents duplicate requests.
+      */
+
+      setTimeout(
+        () => loadAll(),
+        0
+      );
+
+      return;
+    }
+
+
+    if (event === 'SIGNED_OUT') {
+
+      ADMIN_CHECK_RESULT = null;
+
+      showLoginView();
+
+      return;
+    }
+
+
+    /*
+      TOKEN_REFRESHED:
+      intentionally do nothing.
+
+      USER_UPDATED:
+      no dashboard reload needed.
+    */
+  }
+);
+
+
+/* Initial page load */
 
 loadAll();
